@@ -5,6 +5,7 @@
 #include <vector>
 #include <string>
 #include <cstdio>
+#include <numeric>
 #include "../src/data/datareader.h"
 #include "../src/algorithm/forecasting.h"
 #include "../src/evaluation/evaluation.h"
@@ -26,6 +27,10 @@ void testDTWIdentity() {
 
     double distance = forecaster.computeDTW(seq1, seq2);
     assert(std::abs(distance - 0.0) < 1e-6);
+
+    double distanceOpt = forecaster.computeDTWOptimized(seq1, seq2);
+    assert(std::abs(distanceOpt - 0.0) < 1e-6);
+
     std::cout << "[PASS] testDTWIdentity (identical sequences have DTW distance 0)\n";
 }
 
@@ -39,6 +44,12 @@ void testDTWSymmetryAndCost() {
 
     assert(std::abs(d1 - d2) < 1e-6);
     assert(d1 > 0.0);
+
+    double dOpt1 = forecaster.computeDTWOptimized(seq1, seq2);
+    double dOpt2 = forecaster.computeDTWOptimized(seq2, seq1);
+    assert(std::abs(dOpt1 - d1) < 1e-6);
+    assert(std::abs(dOpt2 - d2) < 1e-6);
+
     std::cout << "[PASS] testDTWSymmetryAndCost (symmetric distance)\n";
 }
 
@@ -55,15 +66,232 @@ void testEvaluationMetrics() {
 }
 
 // -------------------------------------------------------------
-// New CSV Validation Unit Tests
+// New DTW Forecasting & Pattern Matching Unit Tests
 // -------------------------------------------------------------
 
 /**
- * @brief Test Requirement: Test a valid CSV file.
+ * @brief Test Requirement: Test sequences with different lengths.
  */
+void testDTWDifferentLengths() {
+    DPForecaster forecaster;
+
+    // Test 1: seq1 length 3, seq2 length 5 (stretching / temporal warping)
+    std::vector<double> seq1 = {10.0, 20.0, 30.0};
+    std::vector<double> seq2 = {10.0, 15.0, 20.0, 25.0, 30.0};
+
+    double dist1 = forecaster.computeDTW(seq1, seq2);
+    double dist2 = forecaster.computeDTW(seq2, seq1);
+    double distOpt1 = forecaster.computeDTWOptimized(seq1, seq2);
+    double distOpt2 = forecaster.computeDTWOptimized(seq2, seq1);
+
+    // Warping distance must be positive, finite, and symmetric
+    assert(dist1 >= 0.0);
+    assert(!std::isinf(dist1));
+    assert(!std::isnan(dist1));
+    assert(std::abs(dist1 - dist2) < 1e-6);
+    assert(std::abs(dist1 - distOpt1) < 1e-6);
+    assert(std::abs(dist2 - distOpt2) < 1e-6);
+
+    // Check table dimensions in lastDPTable: (3+1) x (5+1)
+    const auto& table = forecaster.getLastDPTable();
+    assert(table.size() == seq2.size() + 1); // latest call was computeDTW(seq2, seq1)
+    assert(table[0].size() == seq1.size() + 1);
+
+    // Test 2: seqA length 4, seqB length 8
+    std::vector<double> seqA = {1.0, 3.0, 2.0, 4.0};
+    std::vector<double> seqB = {1.0, 1.5, 2.5, 3.0, 2.8, 2.2, 3.5, 4.0};
+
+    double distAB = forecaster.computeDTW(seqA, seqB);
+    double distBA = forecaster.computeDTW(seqB, seqA);
+    double distOptAB = forecaster.computeDTWOptimized(seqA, seqB);
+
+    assert(distAB >= 0.0);
+    assert(std::abs(distAB - distBA) < 1e-6);
+    assert(std::abs(distAB - distOptAB) < 1e-6);
+
+    std::cout << "[PASS] testDTWDifferentLengths (correctly handled sequences of varying lengths)\n";
+}
+
+/**
+ * @brief Test Requirement: Test sequences with similar and different price patterns.
+ */
+void testDTWSimilarVsDifferentPatterns() {
+    DPForecaster forecaster;
+
+    // Upward trend query pattern
+    std::vector<double> query = {100.0, 102.0, 105.0, 108.0, 112.0};
+
+    // Similar pattern: similar upward trajectory with minor shifts
+    std::vector<double> similarPattern = {101.0, 102.5, 104.5, 109.0, 113.0};
+
+    // Different pattern: downward trajectory
+    std::vector<double> differentPattern = {115.0, 111.0, 107.0, 103.0, 99.0};
+
+    // Completely flat pattern
+    std::vector<double> flatPattern = {100.0, 100.0, 100.0, 100.0, 100.0};
+
+    double distSimilar = forecaster.computeDTW(query, similarPattern);
+    double distDifferent = forecaster.computeDTW(query, differentPattern);
+    double distFlat = forecaster.computeDTW(query, flatPattern);
+
+    // The similar pattern must have a significantly smaller DTW distance than the inverse trend
+    assert(distSimilar < distDifferent);
+    assert(distSimilar < distFlat);
+
+    std::cout << "[PASS] testDTWSimilarVsDifferentPatterns (similar patterns have lower DTW distance)\n";
+}
+
+/**
+ * @brief Test Requirement: Verify that 5-day stock-price predictions are generated correctly.
+ */
+void testForecastFiveDayPrediction() {
+    DataReader reader;
+    std::vector<StockRecord> records = reader.readCSV("data/sample_stock_data.csv");
+    assert(records.size() >= 20);
+
+    std::vector<double> prices = DataReader::extractClosePrices(records);
+
+    int windowSize = 10;
+    int forecastHorizon = 5;
+    int kNearest = 3;
+
+    DPForecaster forecaster(windowSize, forecastHorizon, kNearest);
+    ForecastResult result = forecaster.forecast(prices);
+
+    // Must generate exactly 5-day future price projections
+    assert(static_cast<int>(result.predictedPrices.size()) == forecastHorizon);
+    assert(result.dtwDistance >= 0.0);
+    assert(result.matchedHistoricalStartIndex >= 0);
+    assert(result.matchedHistoricalEndIndex >= result.matchedHistoricalStartIndex);
+    assert(result.matchedHistoricalEndIndex - result.matchedHistoricalStartIndex + 1 == windowSize);
+
+    // Check that all predicted prices are positive, valid, and realistic (within 50% of latest price)
+    double latestPrice = prices.back();
+    for (double pred : result.predictedPrices) {
+        assert(pred > 0.0);
+        assert(!std::isnan(pred));
+        assert(!std::isinf(pred));
+        assert(pred > latestPrice * 0.5 && pred < latestPrice * 1.5);
+    }
+
+    // Verify Top-K matches list
+    const auto& topMatches = forecaster.getLastTopMatches();
+    assert(static_cast<int>(topMatches.size()) == kNearest);
+
+    double totalWeight = 0.0;
+    for (size_t i = 0; i < topMatches.size(); ++i) {
+        assert(topMatches[i].distance >= 0.0);
+        assert(topMatches[i].weight > 0.0);
+        totalWeight += topMatches[i].weight;
+
+        // Matches must be ordered by ascending distance
+        if (i > 0) {
+            assert(topMatches[i].distance >= topMatches[i - 1].distance);
+        }
+    }
+    assert(std::abs(totalWeight - 1.0) < 1e-6);
+
+    std::cout << "[PASS] testForecastFiveDayPrediction (generated valid 5-day projections and Top-K weighting)\n";
+}
+
+/**
+ * @brief Test Requirement: Check edge cases, including insufficient historical data.
+ */
+void testForecastEdgeCases() {
+    DPForecaster forecaster(10, 5, 3);
+
+    // Edge Case 1: Insufficient data points (< windowSize + forecastHorizon = 15)
+    std::vector<double> shortPrices = {100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0};
+    ForecastResult resShort = forecaster.forecast(shortPrices);
+    assert(resShort.predictedPrices.empty());
+
+    // Edge Case 2: Completely empty price series
+    std::vector<double> emptyPrices;
+    ForecastResult resEmpty = forecaster.forecast(emptyPrices);
+    assert(resEmpty.predictedPrices.empty());
+
+    // Edge Case 3: Invalid parameters (negative / zero window or horizon)
+    DPForecaster invalidForecaster(0, 5, 3);
+    std::vector<double> normalPrices(30, 100.0);
+    for (size_t i = 0; i < normalPrices.size(); ++i) normalPrices[i] += i;
+    ForecastResult resInvalid = invalidForecaster.forecast(normalPrices);
+    assert(resInvalid.predictedPrices.empty());
+
+    // Edge Case 4: Zero variance / constant prices (e.g. constant 120.0 for 25 days)
+    std::vector<double> constantPrices(25, 120.0);
+    DPForecaster constForecaster(10, 5, 3);
+    ForecastResult resConst = constForecaster.forecast(constantPrices);
+    assert(resConst.predictedPrices.size() == 5);
+    for (double p : resConst.predictedPrices) {
+        assert(std::abs(p - 120.0) < 1e-4);
+    }
+
+    // Edge Case 5: Exact boundary size (totalPoints == windowSize + forecastHorizon = 15)
+    std::vector<double> exactPrices(15);
+    for (size_t i = 0; i < 15; ++i) exactPrices[i] = 50.0 + i * 2.0;
+    ForecastResult resExact = constForecaster.forecast(exactPrices);
+    assert(resExact.predictedPrices.size() == 5);
+    assert(resExact.matchedHistoricalStartIndex == 0);
+    assert(resExact.matchedHistoricalEndIndex == 9);
+
+    std::cout << "[PASS] testForecastEdgeCases (safely handled insufficient data and edge boundaries)\n";
+}
+
+/**
+ * @brief Test Requirement: Verify memory optimization matches standard DTW calculation.
+ */
+void testDTWMemoryOptimization() {
+    DPForecaster forecaster;
+
+    // Test across various sequence configurations
+    std::vector<std::vector<double>> testPairs = {
+        {1.0, 2.0, 3.0, 4.0, 5.0, 6.0},
+        {1.5, 2.5, 2.8, 3.9, 5.1},
+        {10.0, 12.0, 11.0, 14.0, 13.0, 16.0, 15.0, 18.0},
+        {9.0, 10.5, 13.0, 14.5, 16.2}
+    };
+
+    for (size_t i = 0; i < testPairs.size(); ++i) {
+        for (size_t j = 0; j < testPairs.size(); ++j) {
+            double standardDist = forecaster.computeDTW(testPairs[i], testPairs[j]);
+            double optimizedDist = forecaster.computeDTWOptimized(testPairs[i], testPairs[j]);
+            assert(std::abs(standardDist - optimizedDist) < 1e-9);
+        }
+    }
+
+    std::cout << "[PASS] testDTWMemoryOptimization (O(min(N,M)) memory method matches full 2D DTW)\n";
+}
+
+/**
+ * @brief Test Requirement: Verify direct findTopKMatches function.
+ */
+void testFindTopKMatches() {
+    DPForecaster forecaster(5, 3, 2);
+    std::vector<double> series = {
+        10.0, 11.0, 12.0, 13.0, 14.0,  // Uptrend 1 (idx 0..4)
+        20.0, 18.0, 16.0, 14.0, 12.0,  // Downtrend (idx 5..9)
+        10.5, 11.2, 12.1, 13.3, 14.2,  // Uptrend 2 (idx 10..14)
+        30.0, 30.0, 30.0, 30.0, 30.0   // Flat (idx 15..19)
+    };
+
+    std::vector<double> query = {10.2, 11.1, 12.0, 13.1, 14.0}; // Close to uptrends
+
+    std::vector<TopKMatch> matches = forecaster.findTopKMatches(series, query, 2);
+    assert(matches.size() == 2);
+    assert(matches[0].distance <= matches[1].distance);
+    assert(matches[0].startIndex == 0 || matches[0].startIndex == 10);
+    assert(matches[1].startIndex == 0 || matches[1].startIndex == 10);
+    assert(std::abs(matches[0].weight + matches[1].weight - 1.0) < 1e-6);
+
+    std::cout << "[PASS] testFindTopKMatches (accurately identified Top-K similar patterns)\n";
+}
+
+// -------------------------------------------------------------
+// CSV Validation Unit Tests
+// -------------------------------------------------------------
+
 void testValidCSVFile() {
     DataReader reader;
-    // 1. Test reading project sample stock data
     std::vector<StockRecord> records = reader.readCSV("data/sample_stock_data.csv");
     assert(!records.empty());
     assert(records.size() == 60);
@@ -74,7 +302,6 @@ void testValidCSVFile() {
         assert(!r.date.empty());
     }
 
-    // 2. Test reading a custom generated valid CSV file
     const std::string tempFile = "temp_valid_test.csv";
     std::string csvContent =
         "Date,Open,High,Low,Close,Volume\n"
@@ -99,15 +326,11 @@ void testValidCSVFile() {
     std::cout << "[PASS] testValidCSVFile (successfully loaded and verified valid CSV records)\n";
 }
 
-/**
- * @brief Test Requirement: Test a missing CSV file.
- */
 void testMissingCSVFile() {
     DataReader reader;
     const std::string missingFile = "data/non_existent_file_12345.csv";
     std::vector<StockRecord> records = reader.readCSV(missingFile);
 
-    // Records must be empty and errors must be reported without crashing
     assert(records.empty());
     assert(!reader.getErrors().empty());
     bool foundMissingMessage = false;
@@ -122,46 +345,38 @@ void testMissingCSVFile() {
     std::cout << "[PASS] testMissingCSVFile (handled missing file gracefully without crashing)\n";
 }
 
-/**
- * @brief Test Requirement: Test invalid date formats.
- */
 void testInvalidDateFormats() {
-    // 1. Direct unit checks on helper isValidDate
     std::string reason;
     assert(DataReader::isValidDate("2024-01-15", &reason) == true);
-    assert(DataReader::isValidDate("2024-02-29", &reason) == true); // 2024 is leap year
-    assert(DataReader::isValidDate("2023-02-29", &reason) == false); // 2023 is not leap year
-    assert(DataReader::isValidDate("2024-04-31", &reason) == false); // April has 30 days
-    assert(DataReader::isValidDate("2024-13-01", &reason) == false); // Month 13 invalid
-    assert(DataReader::isValidDate("2024-00-10", &reason) == false); // Month 00 invalid
-    assert(DataReader::isValidDate("01-02-2024", &reason) == false); // DD-MM-YYYY invalid
-    assert(DataReader::isValidDate("2024/01/02", &reason) == false); // Slashes invalid
-    assert(DataReader::isValidDate("2024-1-2", &reason) == false);   // Missing leading zeros
+    assert(DataReader::isValidDate("2024-02-29", &reason) == true);
+    assert(DataReader::isValidDate("2023-02-29", &reason) == false);
+    assert(DataReader::isValidDate("2024-04-31", &reason) == false);
+    assert(DataReader::isValidDate("2024-13-01", &reason) == false);
+    assert(DataReader::isValidDate("2024-00-10", &reason) == false);
+    assert(DataReader::isValidDate("01-02-2024", &reason) == false);
+    assert(DataReader::isValidDate("2024/01/02", &reason) == false);
+    assert(DataReader::isValidDate("2024-1-2", &reason) == false);
     assert(DataReader::isValidDate("invalid-date", &reason) == false);
 
-    // 2. CSV parsing with invalid dates
     const std::string tempFile = "temp_invalid_dates.csv";
     std::string csvContent =
         "Date,Open,High,Low,Close,Volume\n"
-        "2024-01-02,150.0,155.0,149.0,152.0,1000000\n"       // Valid (Row 2)
-        "2024/01/03,151.0,156.0,150.0,153.0,1000000\n"       // Invalid format slash (Row 3)
-        "04-01-2024,152.0,157.0,151.0,154.0,1000000\n"       // Invalid order DD-MM-YYYY (Row 4)
-        "2024-02-30,153.0,158.0,152.0,155.0,1000000\n"       // Invalid day Feb 30 (Row 5)
-        "2024-13-01,154.0,159.0,153.0,156.0,1000000\n"       // Invalid month 13 (Row 6)
-        "not-a-date,155.0,160.0,154.0,157.0,1000000\n"       // Completely non-date (Row 7)
-        "2024-01-08,156.0,161.0,155.0,158.0,1000000\n";      // Valid (Row 8)
+        "2024-01-02,150.0,155.0,149.0,152.0,1000000\n"
+        "2024/01/03,151.0,156.0,150.0,153.0,1000000\n"
+        "04-01-2024,152.0,157.0,151.0,154.0,1000000\n"
+        "2024-02-30,153.0,158.0,152.0,155.0,1000000\n"
+        "2024-13-01,154.0,159.0,153.0,156.0,1000000\n"
+        "not-a-date,155.0,160.0,154.0,157.0,1000000\n"
+        "2024-01-08,156.0,161.0,155.0,158.0,1000000\n";
     createTempCSV(tempFile, csvContent);
 
     DataReader reader;
     std::vector<StockRecord> records = reader.readCSV(tempFile);
     std::remove(tempFile.c_str());
 
-    // Only the 2 valid rows must be accepted
     assert(records.size() == 2);
     assert(records[0].date == "2024-01-02");
     assert(records[1].date == "2024-01-08");
-
-    // Check that error messages were logged for rows 3, 4, 5, 6, 7
     assert(reader.getErrors().size() == 5);
     for (const auto& err : reader.getErrors()) {
         assert(err.find("invalid date format") != std::string::npos);
@@ -170,97 +385,77 @@ void testInvalidDateFormats() {
     std::cout << "[PASS] testInvalidDateFormats (filtered out all invalid dates and reported errors)\n";
 }
 
-/**
- * @brief Test Requirement: Test negative and non-numeric prices.
- */
 void testNegativeAndNonNumericPrices() {
-    // 1. Direct unit checks on helper parsePositivePrice
     double val = 0.0;
     std::string reason;
     assert(DataReader::parsePositivePrice("150.25", val, &reason) == true && std::abs(val - 150.25) < 1e-6);
     assert(DataReader::parsePositivePrice("0.01", val, &reason) == true && std::abs(val - 0.01) < 1e-6);
-    assert(DataReader::parsePositivePrice("-10.5", val, &reason) == false); // Negative
-    assert(DataReader::parsePositivePrice("0.0", val, &reason) == false);   // Zero
-    assert(DataReader::parsePositivePrice("-0.0", val, &reason) == false);  // Zero
-    assert(DataReader::parsePositivePrice("abc", val, &reason) == false);   // Non-numeric
-    assert(DataReader::parsePositivePrice("$150", val, &reason) == false);  // Non-numeric symbol
-    assert(DataReader::parsePositivePrice("150.5.5", val, &reason) == false); // Malformed float
-    assert(DataReader::parsePositivePrice("150abc", val, &reason) == false); // Trailing chars
+    assert(DataReader::parsePositivePrice("-10.5", val, &reason) == false);
+    assert(DataReader::parsePositivePrice("0.0", val, &reason) == false);
+    assert(DataReader::parsePositivePrice("-0.0", val, &reason) == false);
+    assert(DataReader::parsePositivePrice("abc", val, &reason) == false);
+    assert(DataReader::parsePositivePrice("$150", val, &reason) == false);
+    assert(DataReader::parsePositivePrice("150.5.5", val, &reason) == false);
+    assert(DataReader::parsePositivePrice("150abc", val, &reason) == false);
 
-    // 2. CSV parsing with negative and non-numeric prices
     const std::string tempFile = "temp_invalid_prices.csv";
     std::string csvContent =
         "Date,Open,High,Low,Close,Volume\n"
-        "2024-01-02,150.0,155.0,149.0,152.0,1000000\n"       // Valid (Row 2)
-        "2024-01-03,151.0,156.0,150.0,-153.0,1000000\n"      // Negative close price (Row 3)
-        "2024-01-04,152.0,157.0,151.0,0.0,1000000\n"         // Zero close price (Row 4)
-        "2024-01-05,153.0,158.0,152.0,N/A,1000000\n"         // Non-numeric close price N/A (Row 5)
-        "2024-01-06,154.0,159.0,153.0,$155.00,1000000\n"     // Non-numeric currency close price (Row 6)
-        "2024-01-07,-150.0,160.0,154.0,156.0,1000000\n"      // Negative open price (Row 7)
-        "2024-01-08,155.0,140.0,150.0,157.0,1000000\n"       // High price < Low price (Row 8)
-        "2024-01-09,157.0,162.0,156.0,159.0,1000000\n";      // Valid (Row 9)
+        "2024-01-02,150.0,155.0,149.0,152.0,1000000\n"
+        "2024-01-03,151.0,156.0,150.0,-153.0,1000000\n"
+        "2024-01-04,152.0,157.0,151.0,0.0,1000000\n"
+        "2024-01-05,153.0,158.0,152.0,N/A,1000000\n"
+        "2024-01-06,154.0,159.0,153.0,$155.00,1000000\n"
+        "2024-01-07,-150.0,160.0,154.0,156.0,1000000\n"
+        "2024-01-08,155.0,140.0,150.0,157.0,1000000\n"
+        "2024-01-09,157.0,162.0,156.0,159.0,1000000\n";
     createTempCSV(tempFile, csvContent);
 
     DataReader reader;
     std::vector<StockRecord> records = reader.readCSV(tempFile);
     std::remove(tempFile.c_str());
 
-    // Only rows 2 and 9 should be accepted
     assert(records.size() == 2);
     assert(records[0].date == "2024-01-02");
     assert(records[0].closePrice == 152.0);
     assert(records[1].date == "2024-01-09");
     assert(records[1].closePrice == 159.0);
-
-    // Errors recorded for rows 3, 4, 5, 6, 7, 8
     assert(reader.getErrors().size() == 6);
 
     std::cout << "[PASS] testNegativeAndNonNumericPrices (rejected negative and non-numeric prices)\n";
 }
 
-/**
- * @brief Test Requirement: Test missing values and empty rows.
- */
 void testMissingValuesAndEmptyRows() {
     const std::string tempFile = "temp_missing_empty.csv";
     std::string csvContent =
         "Date,Open,High,Low,Close,Volume\n"
-        "2024-01-02,150.0,155.0,149.0,152.0,1000000\n"       // Valid (Row 2)
-        "\n"                                                  // Blank empty row (Row 3)
-        "   \t  \r\n"                                         // Whitespace-only empty row (Row 4)
-        ",,,,,\n"                                             // Row with commas but all empty cells (Row 5)
-        ",151.0,156.0,150.0,153.0,1000000\n"                  // Missing date (Row 6)
-        "2024-01-05,152.0,157.0,151.0,,1000000\n"             // Missing close price (Row 7)
-        "2024-01-06,153.0\n"                                  // Insufficient columns (Row 8)
-        "2024-01-07,154.0,159.0,153.0,156.0,1000000\n";      // Valid (Row 9)
+        "2024-01-02,150.0,155.0,149.0,152.0,1000000\n"
+        "\n"
+        "   \t  \r\n"
+        ",,,,,\n"
+        ",151.0,156.0,150.0,153.0,1000000\n"
+        "2024-01-05,152.0,157.0,151.0,,1000000\n"
+        "2024-01-06,153.0\n"
+        "2024-01-07,154.0,159.0,153.0,156.0,1000000\n";
     createTempCSV(tempFile, csvContent);
 
     DataReader reader;
     std::vector<StockRecord> records = reader.readCSV(tempFile);
     std::remove(tempFile.c_str());
 
-    // Only rows 2 and 9 are valid
     assert(records.size() == 2);
     assert(records[0].date == "2024-01-02");
     assert(records[1].date == "2024-01-07");
-
-    // Warnings logged for empty rows (rows 3, 4, 5)
     assert(reader.getWarnings().size() >= 3);
     for (const auto& w : reader.getWarnings()) {
         assert(w.find("empty row") != std::string::npos);
     }
-
-    // Errors logged for missing date, missing close, and insufficient columns (rows 6, 7, 8)
     assert(reader.getErrors().size() == 3);
 
     std::cout << "[PASS] testMissingValuesAndEmptyRows (handled empty rows and missing fields cleanly)\n";
 }
 
-/**
- * @brief Test Requirement: Test missing required columns in CSV header.
- */
 void testMissingRequiredHeaders() {
-    // 1. Missing Close column in header
     const std::string tempNoClose = "temp_no_close.csv";
     createTempCSV(tempNoClose,
         "Date,Open,High,Low,Volume\n"
@@ -273,7 +468,6 @@ void testMissingRequiredHeaders() {
     assert(!reader1.getErrors().empty());
     assert(reader1.getErrors()[0].find("Closing Price (Close)") != std::string::npos);
 
-    // 2. Missing Date column in header
     const std::string tempNoDate = "temp_no_date.csv";
     createTempCSV(tempNoDate,
         "Open,High,Low,Close,Volume\n"
@@ -289,9 +483,6 @@ void testMissingRequiredHeaders() {
     std::cout << "[PASS] testMissingRequiredHeaders (rejected CSVs with missing required header columns)\n";
 }
 
-/**
- * @brief Test Requirement: Prevent invalid records from entering the forecasting algorithm.
- */
 void testPreventInvalidRecordsEnteringForecasting() {
     const std::string mixedFile = "temp_mixed_forecasting.csv";
     std::string csvContent =
@@ -318,21 +509,17 @@ void testPreventInvalidRecordsEnteringForecasting() {
     std::vector<StockRecord> records = reader.readCSV(mixedFile);
     std::remove(mixedFile.c_str());
 
-    // 17 lines minus header = 16 rows: 3 invalid rows (invalid date, negative price, empty row), 13 valid rows
     assert(records.size() == 13);
 
-    // Extract close prices
     std::vector<double> closePrices = DataReader::extractClosePrices(records);
     assert(closePrices.size() == 13);
 
-    // Ensure all close prices entering the algorithm are strictly positive and finite
     for (double p : closePrices) {
         assert(p > 0.0);
         assert(!std::isnan(p));
         assert(!std::isinf(p));
     }
 
-    // Pass to forecaster
     DPForecaster forecaster(5, 2, 1);
     ForecastResult result = forecaster.forecast(closePrices);
 
@@ -351,10 +538,18 @@ int main() {
     std::cout << "      RUNNING COMPREHENSIVE STOCK PREDICTOR TESTS       \n";
     std::cout << "========================================================\n";
 
-    // Original algorithm tests
+    // Original & Core DTW algorithm tests
     testDTWIdentity();
     testDTWSymmetryAndCost();
     testEvaluationMetrics();
+
+    // New DTW Forecasting & Pattern Matching Unit Tests
+    testDTWDifferentLengths();
+    testDTWSimilarVsDifferentPatterns();
+    testForecastFiveDayPrediction();
+    testForecastEdgeCases();
+    testDTWMemoryOptimization();
+    testFindTopKMatches();
 
     // Required CSV validation tests
     testValidCSVFile();
@@ -366,7 +561,7 @@ int main() {
     testPreventInvalidRecordsEnteringForecasting();
 
     std::cout << "========================================================\n";
-    std::cout << "      ALL UNIT AND VALIDATION TESTS PASSED (10/10)!     \n";
+    std::cout << "      ALL UNIT AND VALIDATION TESTS PASSED (16/16)!     \n";
     std::cout << "========================================================\n";
     return 0;
 }
