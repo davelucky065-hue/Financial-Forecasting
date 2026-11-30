@@ -65,6 +65,192 @@ void testEvaluationMetrics() {
     std::cout << "[PASS] testEvaluationMetrics (MAE, MAPE, RMSE accuracy)\n";
 }
 
+void testEvaluationMAE() {
+    std::vector<double> actual = {100.0, 105.0, 110.0, 115.0};
+    std::vector<double> predicted = {102.0, 103.0, 112.0, 115.0};
+
+    // Errors: |100-102|=2, |105-103|=2, |110-112|=2, |115-115|=0
+    // MAE = (2 + 2 + 2 + 0) / 4 = 1.5
+    double mae = Evaluator::calculateMAE(actual, predicted);
+    assert(std::abs(mae - 1.5) < 1e-6);
+
+    EvaluationMetrics m = Evaluator::calculateMetrics(actual, predicted);
+    assert(std::abs(m.mae - 1.5) < 1e-6);
+    assert(std::abs(m.minAbsError - 0.0) < 1e-6);
+    assert(std::abs(m.maxAbsError - 2.0) < 1e-6);
+
+    std::cout << "[PASS] testEvaluationMAE (exact hand-calculated MAE = 1.50)\n";
+}
+
+void testEvaluationMAPEZeroExclusion() {
+    // Zero actual value at index 0 must be safely excluded from MAPE calculation
+    std::vector<double> actual = {0.0, 100.0, 200.0};
+    std::vector<double> predicted = {5.0, 105.0, 190.0};
+
+    EvaluationMetrics metrics = Evaluator::calculateMetrics(actual, predicted, 0.0);
+
+    // Valid points for MAPE:
+    // index 1: |100 - 105| / 100 * 100% = 5.0%
+    // index 2: |200 - 190| / 200 * 100% = 5.0%
+    // Average MAPE over valid non-zero actuals = (5.0 + 5.0) / 2 = 5.0%
+    assert(metrics.validMapeCount == 2);
+    assert(metrics.isMapeValid == true);
+    assert(std::abs(metrics.mape - 5.0) < 1e-6);
+
+    // Test all-zero actual values case: must not divide by zero or crash
+    std::vector<double> allZeroActual = {0.0, 0.0};
+    std::vector<double> anyPredicted = {10.0, 20.0};
+
+    EvaluationMetrics zeroMetrics = Evaluator::calculateMetrics(allZeroActual, anyPredicted, 0.0);
+    assert(zeroMetrics.validMapeCount == 0);
+    assert(zeroMetrics.isMapeValid == false);
+    assert(zeroMetrics.mape == 0.0);
+
+    std::cout << "[PASS] testEvaluationMAPEZeroExclusion (zero actual excluded safely, no division by zero)\n";
+}
+
+void testEvaluationRMSEAndMSE() {
+    std::vector<double> actual = {10.0, 20.0};
+    std::vector<double> predicted = {12.0, 24.0};
+
+    // Errors: (10-12)^2 = 4, (20-24)^2 = 16
+    // MSE = (4 + 16) / 2 = 10.0
+    // RMSE = sqrt(10.0) = 3.16227766...
+    double mse = Evaluator::calculateMSE(actual, predicted);
+    double rmse = Evaluator::calculateRMSE(actual, predicted);
+
+    assert(std::abs(mse - 10.0) < 1e-6);
+    assert(std::abs(rmse - std::sqrt(10.0)) < 1e-6);
+
+    EvaluationMetrics m = Evaluator::calculateMetrics(actual, predicted);
+    assert(std::abs(m.mse - 10.0) < 1e-6);
+    assert(std::abs(m.rmse - std::sqrt(10.0)) < 1e-6);
+
+    std::cout << "[PASS] testEvaluationRMSEAndMSE (exact MSE = 10.0, RMSE = sqrt(10))\n";
+}
+
+void testEvaluationDirectionalAccuracyWithBaseline() {
+    double baseline = 100.0;
+    std::vector<double> actual = {105.0, 102.0, 108.0};
+    // Actual movements:
+    // Step 1: 105 - 100 = +5 (Up)
+    // Step 2: 102 - 105 = -3 (Down)
+    // Step 3: 108 - 102 = +6 (Up)
+
+    // Predicted movements (3/3 matches):
+    // Step 1: 103 - 100 = +3 (Up) -> Match
+    // Step 2: 101 - 103 = -2 (Down) -> Match
+    // Step 3: 109 - 101 = +8 (Up) -> Match
+    std::vector<double> predictedAllMatch = {103.0, 101.0, 109.0};
+    EvaluationMetrics m1 = Evaluator::calculateMetrics(actual, predictedAllMatch, baseline);
+    assert(std::abs(m1.directionalAccuracy - 100.0) < 1e-6);
+
+    // Predicted with 1 mismatch out of 3:
+    // Step 2: 104 - 103 = +1 (Up) -> Mismatch (actual is Down)
+    std::vector<double> predictedOneMismatch = {103.0, 104.0, 109.0};
+    EvaluationMetrics m2 = Evaluator::calculateMetrics(actual, predictedOneMismatch, baseline);
+    // 2 matches / 3 steps = 66.6667%
+    assert(std::abs(m2.directionalAccuracy - (2.0 / 3.0 * 100.0)) < 1e-4);
+
+    std::cout << "[PASS] testEvaluationDirectionalAccuracyWithBaseline (accurate directional scoring with baseline)\n";
+}
+
+void testEvaluationDirectionalAccuracyWithoutBaseline() {
+    // When no baseline is provided, step 0 cannot be evaluated for direction
+    // Direction is evaluated over steps 1..N-1
+    std::vector<double> actual = {100.0, 105.0, 102.0};
+    // Step 1: 105 - 100 = +5 (Up)
+    // Step 2: 102 - 105 = -3 (Down)
+
+    std::vector<double> predicted = {100.0, 103.0, 101.0};
+    // Step 1: 103 - 100 = +3 (Up) -> Match
+    // Step 2: 101 - 103 = -2 (Down) -> Match
+
+    EvaluationMetrics m = Evaluator::calculateMetrics(actual, predicted, 0.0);
+    // 2 evaluated steps, 2 matches = 100%
+    assert(std::abs(m.directionalAccuracy - 100.0) < 1e-6);
+
+    std::cout << "[PASS] testEvaluationDirectionalAccuracyWithoutBaseline (handles missing baseline safely)\n";
+}
+
+void testEvaluationEmptyAndMismatchedInputs() {
+    // 1. Both empty
+    std::vector<double> empty1;
+    std::vector<double> empty2;
+    EvaluationMetrics mEmpty = Evaluator::calculateMetrics(empty1, empty2);
+    assert(mEmpty.sampleCount == 0);
+    assert(mEmpty.mae == 0.0);
+    assert(mEmpty.rmse == 0.0);
+    assert(mEmpty.mape == 0.0);
+    assert(mEmpty.directionalAccuracy == 0.0);
+
+    // 2. One empty
+    std::vector<double> populated = {100.0, 105.0};
+    EvaluationMetrics mOneEmpty = Evaluator::calculateMetrics(populated, empty1);
+    assert(mOneEmpty.sampleCount == 0);
+
+    // 3. Mismatched lengths: actual size 4, predicted size 2
+    std::vector<double> actual4 = {100.0, 102.0, 104.0, 106.0};
+    std::vector<double> pred2 = {100.5, 101.5};
+    EvaluationMetrics mMismatch = Evaluator::calculateMetrics(actual4, pred2);
+
+    assert(mMismatch.hasMismatchedLengths == true);
+    assert(mMismatch.sampleCount == 2);
+    // Evaluates first 2 points: |100-100.5|=0.5, |102-101.5|=0.5. MAE = 0.5
+    assert(std::abs(mMismatch.mae - 0.5) < 1e-6);
+
+    std::cout << "[PASS] testEvaluationEmptyAndMismatchedInputs (handles empty & mismatched sizes gracefully)\n";
+}
+
+void testEvaluationNaNAndInfHandling() {
+    double nanVal = std::numeric_limits<double>::quiet_NaN();
+    double infVal = std::numeric_limits<double>::infinity();
+
+    std::vector<double> actual = {100.0, nanVal, 105.0, 110.0, 120.0};
+    std::vector<double> predicted = {102.0, 101.0, infVal, 112.0, nanVal};
+
+    // Index 0: (100.0, 102.0) -> Valid, error = 2.0
+    // Index 1: (NaN, 101.0)   -> Invalid, skipped
+    // Index 2: (105.0, Inf)   -> Invalid, skipped
+    // Index 3: (110.0, 112.0) -> Valid, error = 2.0
+    // Index 4: (120.0, NaN)   -> Invalid, skipped
+
+    EvaluationMetrics m = Evaluator::calculateMetrics(actual, predicted, 98.0);
+
+    assert(m.sampleCount == 2);
+    assert(m.skippedInvalidCount == 3);
+    assert(std::abs(m.mae - 2.0) < 1e-6);
+    assert(!std::isnan(m.mae));
+    assert(!std::isinf(m.mae));
+    assert(!std::isnan(m.rmse));
+    assert(!std::isinf(m.rmse));
+
+    std::cout << "[PASS] testEvaluationNaNAndInfHandling (filters non-finite NaN/Inf values without crashing)\n";
+}
+
+void testPriceComparisonStructure() {
+    std::vector<double> actual = {100.0, 105.0};
+    std::vector<double> predicted = {102.0, 104.0};
+    std::vector<std::string> dates = {"2024-01-01", "2024-01-02"};
+
+    std::vector<StepComparison> steps = Evaluator::comparePrices(actual, predicted, 98.0, dates);
+
+    assert(steps.size() == 2);
+    assert(steps[0].step == 1);
+    assert(steps[0].date == "2024-01-01");
+    assert(std::abs(steps[0].actual - 100.0) < 1e-6);
+    assert(std::abs(steps[0].predicted - 102.0) < 1e-6);
+    assert(std::abs(steps[0].absError - 2.0) < 1e-6);
+    assert(steps[0].isPctErrorValid == true);
+    assert(steps[0].directionMatched == true); // 100>98 (up) and 102>98 (up)
+
+    assert(steps[1].step == 2);
+    assert(steps[1].date == "2024-01-02");
+    assert(std::abs(steps[1].absError - 1.0) < 1e-6);
+
+    std::cout << "[PASS] testPriceComparisonStructure (step-by-step price comparison verified)\n";
+}
+
 // -------------------------------------------------------------
 // New DTW Forecasting & Pattern Matching Unit Tests
 // -------------------------------------------------------------
@@ -551,6 +737,16 @@ int main() {
     testDTWMemoryOptimization();
     testFindTopKMatches();
 
+    // Comprehensive Evaluation Metrics Tests
+    testEvaluationMAE();
+    testEvaluationMAPEZeroExclusion();
+    testEvaluationRMSEAndMSE();
+    testEvaluationDirectionalAccuracyWithBaseline();
+    testEvaluationDirectionalAccuracyWithoutBaseline();
+    testEvaluationEmptyAndMismatchedInputs();
+    testEvaluationNaNAndInfHandling();
+    testPriceComparisonStructure();
+
     // Required CSV validation tests
     testValidCSVFile();
     testMissingCSVFile();
@@ -561,7 +757,7 @@ int main() {
     testPreventInvalidRecordsEnteringForecasting();
 
     std::cout << "========================================================\n";
-    std::cout << "      ALL UNIT AND VALIDATION TESTS PASSED (16/16)!     \n";
+    std::cout << "      ALL UNIT AND VALIDATION TESTS PASSED (24/24)!     \n";
     std::cout << "========================================================\n";
     return 0;
 }
